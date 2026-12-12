@@ -10598,25 +10598,38 @@ impl Host {
         // Drain the fed-heap writes announced during preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
+            let _opti = crate::submitzones::enter(crate::submitzones::Place::HeapSend);
             self.heap_send(this_submission, prelude_sends.as_mut());
         }
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
-        crate::heapfeed::cut(this_submission);
+        {
+            let _opti = crate::submitzones::enter(crate::submitzones::Place::HeapCut);
+            crate::heapfeed::cut(this_submission);
+        }
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
         let mut cut_executed = CutExecuted::executed(this_submission);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
-        self.signal_copies();
+        {
+            let _opti = crate::submitzones::enter(crate::submitzones::Place::SignalCopies);
+            self.signal_copies();
+        }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
-        crate::sparse::send(self);
+        {
+            let _opti = crate::submitzones::enter(crate::submitzones::Place::SparseSend);
+            crate::sparse::send(self);
+        }
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
-        crate::poolheap::send(self);
+        {
+            let _opti = crate::submitzones::enter(crate::submitzones::Place::PoolSend);
+            crate::poolheap::send(self);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());

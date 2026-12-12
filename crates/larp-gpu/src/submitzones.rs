@@ -71,6 +71,17 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+    // vodka-opti: parts of the small_send stage, as places of their own.
+    /// `heap_send`: the fed heap's queued copies.
+    HeapSend,
+    /// `heapfeed::cut`, with its wait for writes in place.
+    HeapCut,
+    /// `signal_copies`.
+    SignalCopies,
+    /// `sparse::send`: reserved buffers' tile mappings.
+    SparseSend,
+    /// `poolheap::send`: the alias pool's tile mappings.
+    PoolSend,
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -102,13 +113,14 @@ pub(crate) mod timing {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    pub(crate) const NAMES: [&str; 26] = [
+    pub(crate) const NAMES: [&str; 31] = [
         "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush", "snapshots",
         "pieces_send", "texture_send", "small_send", "card_before", "execute", "after", "sync", "queue", "join",
-        "most", "land", "release", "present", "signal", "wait", "frame_wait",
+        "most", "land", "release", "present", "signal", "wait", "frame_wait", "heap_send", "heap_cut",
+        "signal_copies", "sparse_send", "pool_send",
     ];
     /// Nanoseconds in each place since the last read.
-    pub(crate) static NS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
+    pub(crate) static NS: [AtomicU64; 31] = [const { AtomicU64::new(0) }; 31];
 
     thread_local! {
         static STACK: RefCell<Vec<(Place, Instant)>> = const { RefCell::new(Vec::new()) };
@@ -200,6 +212,11 @@ fn of(place: Place) -> Zone {
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
         Place::FrameWait => at!("frame event wait"),
+        Place::HeapSend => at!("submit: heap_send"),
+        Place::HeapCut => at!("submit: heapfeed cut"),
+        Place::SignalCopies => at!("submit: signal_copies"),
+        Place::SparseSend => at!("submit: sparse tile mappings"),
+        Place::PoolSend => at!("submit: alias pool tile mappings"),
     })
 }
 
