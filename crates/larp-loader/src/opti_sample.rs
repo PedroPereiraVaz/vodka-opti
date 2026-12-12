@@ -3,8 +3,8 @@
 //!
 //! A thread of ours wakes about 100 times a second, looks at which of the
 //! process's threads ran since its last look, and for each of those reads
-//! where it is now (its instruction pointer): suspended only while its
-//! context is read, nothing allocated or locked meanwhile. Each report
+//! where it is now and who called it (its stack, unwound while it is
+//! suspended, into a buffer allocated beforehand). Each report
 //! says where the samples fell: by thread (numbered threads together), by
 //! module, and the busiest functions (the layer's own by name from its PDB,
 //! the title's as `title+<rva>`, other modules as `module+<rva>` or by
@@ -19,25 +19,39 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS, SYMOPT_UNDNAME,
-    SymFromAddrW, SymInitializeW, SymSetOptions,
+    SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS, SYMOPT_UNDNAME, SymFromAddrW, SymInitializeW, SymSetOptions,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadTimes, OpenThread,
-    ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+    THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
-
-/// `GetThreadContext` wants a 16-byte aligned context.
-#[repr(C, align(16))]
-struct Aligned(CONTEXT);
 
 struct Watched {
     handle: HANDLE,
     time: u64,
     group: String,
+    /// Base priority, said once read (title threads are told apart by it).
+    priority: Option<i32>,
+}
+
+/// The base and size of the image mapped at `base` (its headers).
+fn image_span(base: usize) -> (usize, usize) {
+    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
+    // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
+    let size = unsafe {
+        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        ((nt + 0x50) as *const u32).read_unaligned() as usize
+    };
+    (base, size)
+}
+
+fn within(a: u64, span: (usize, usize)) -> bool {
+    let a = a as usize;
+    a >= span.0 && a < span.0 + span.1
 }
 
 fn ticks(f: FILETIME) -> u64 {
@@ -109,23 +123,6 @@ fn thread_ids() -> Vec<u32> {
     ids
 }
 
-/// The instruction pointer of a thread that is not this one, read while
-/// it is suspended (nothing is allocated or locked meanwhile).
-fn rip_of(handle: HANDLE) -> Option<u64> {
-    // SAFETY: zeroed is a valid CONTEXT.
-    let mut context = Aligned(unsafe { std::mem::zeroed() });
-    context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
-    // SAFETY: suspends, reads and resumes another thread of this process.
-    unsafe {
-        if SuspendThread(handle) == u32::MAX {
-            return None;
-        }
-        let ok = GetThreadContext(handle, &mut context.0) != 0;
-        ResumeThread(handle);
-        ok.then_some(context.0.Rip)
-    }
-}
-
 /// Names addresses: the title's image by rva, the rest through DbgHelp.
 struct Namer {
     title: (usize, usize),
@@ -186,13 +183,7 @@ pub fn start(base: usize) {
     else {
         return;
     };
-    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
-    // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
-    let size = unsafe {
-        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
-        ((nt + 0x50) as *const u32).read_unaligned() as usize
-    };
-    let title = (base, size);
+    let title = image_span(base);
     let spawned = std::thread::Builder::new().name("opti-sampler".into()).spawn(move || run(title, Duration::from_secs(every)));
     match spawned {
         Ok(_) => tracing::info!(every_s = every, "opti: sampler on (LARP_OPTI_SAMPLE)"),
@@ -203,6 +194,11 @@ pub fn start(base: usize) {
 fn run(title: (usize, usize), every: Duration) {
     let mut watched: HashMap<u32, Watched> = HashMap::new();
     let mut samples: HashMap<(String, u64), u32> = HashMap::new();
+    // Per thread group: the first two frames in the layer or the title
+    // (who called into what the leaf is, a wait's caller above all).
+    let mut chains: HashMap<(String, [u64; 2]), u32> = HashMap::new();
+    // SAFETY: our own executable's handle.
+    let layer = image_span(unsafe { GetModuleHandleW(std::ptr::null()) } as usize);
     let mut namer = Namer { title, ready: false, known: HashMap::new() };
     let mut listed = Instant::now() - Duration::from_secs(10);
     let mut reported = Instant::now();
@@ -231,13 +227,17 @@ fn run(title: (usize, usize), every: Duration) {
                 }
                 // SAFETY: opens a thread of our own process.
                 let handle = unsafe {
-                    OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, 0, id)
+                    OpenThread(
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                        0,
+                        id,
+                    )
                 };
                 if handle.is_null() {
                     continue;
                 }
                 let group = group_of(&name_of(handle));
-                watched.insert(id, Watched { handle, time: cpu_time(handle), group });
+                watched.insert(id, Watched { handle, time: cpu_time(handle), group, priority: None });
             }
         }
         for w in watched.values_mut() {
@@ -246,13 +246,21 @@ fn run(title: (usize, usize), every: Duration) {
                 continue;
             }
             w.time = now;
-            if let Some(rip) = rip_of(w.handle) {
-                *samples.entry((w.group.clone(), rip)).or_insert(0) += 1;
-                total += 1;
+            let (frames, (_, base)) = crate::stacks::frames_of(w.handle);
+            let Some(&rip) = frames.first() else { continue };
+            if w.priority.is_none() && w.group.starts_with("title") {
+                w.priority = Some(base);
+                w.group = format!("{}/p{base}", w.group);
             }
+            *samples.entry((w.group.clone(), rip)).or_insert(0) += 1;
+            let mut ours = frames.iter().copied().filter(|&a| within(a, layer) || within(a, title));
+            let chain = [ours.next().unwrap_or(0), ours.next().unwrap_or(0)];
+            *chains.entry((w.group.clone(), chain)).or_insert(0) += 1;
+            total += 1;
         }
         if reported.elapsed() >= every && total > 0 {
             report(&mut samples, &mut namer, total, reported.elapsed());
+            report_chains(&mut chains, &mut namer, total);
             total = 0;
             reported = Instant::now();
         }
@@ -297,6 +305,28 @@ fn report(samples: &mut HashMap<(String, u64), u32>, namer: &mut Namer, total: u
     for (group, _) in groups.into_iter().take(8) {
         if let Some(f) = by_group_function.remove(&group) {
             tracing::info!("opti: sample: in {group}: {}", top(f, 14, total_f));
+        }
+    }
+}
+
+/// Per busy thread group, the callers in the layer or the title that the
+/// samples fell under (`inner<-outer`).
+fn report_chains(chains: &mut HashMap<(String, [u64; 2]), u32>, namer: &mut Namer, total: u64) {
+    let taken = std::mem::take(chains);
+    let total_f = total as f64;
+    let mut by_group: HashMap<String, HashMap<String, u32>> = HashMap::new();
+    let mut group_total: HashMap<String, u32> = HashMap::new();
+    for ((group, [a, b]), count) in taken {
+        let name = |n: &mut Namer, x: u64| if x == 0 { "-".to_string() } else { n.name(x) };
+        let key = format!("{}<-{}", name(namer, a), name(namer, b));
+        *group_total.entry(group.clone()).or_insert(0) += count;
+        *by_group.entry(group).or_default().entry(key).or_insert(0) += count;
+    }
+    let mut groups: Vec<(String, u32)> = group_total.into_iter().collect();
+    groups.sort_by(|a, b| b.1.cmp(&a.1));
+    for (group, _) in groups.into_iter().take(6) {
+        if let Some(f) = by_group.remove(&group) {
+            tracing::info!("opti: sample: callers in {group}: {}", top(f, 12, total_f));
         }
     }
 }
