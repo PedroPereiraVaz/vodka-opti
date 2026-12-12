@@ -43,11 +43,21 @@ pub enum Switch {
     /// (`SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK)`; Windows
     /// honours it only in developer mode).
     BgOff = 2,
+    /// The driver's background shader threads ("D3D Background Thread")
+    /// run as EcoQoS (Windows power throttling) at idle priority: the
+    /// recompiles still happen, on spare time, at the clocks Windows keeps
+    /// for background work, so the power they took on a laptop whose CPU and
+    /// GPU share one budget is left to the title and the card.
+    D3dbgEco = 3,
 }
 
 /// Every switch with its name, for the environment and the log.
-const SWITCHES: [(Switch, &str); 3] =
-    [(Switch::Noop, "NOOP"), (Switch::D3dbgPin, "D3DBG_PIN"), (Switch::BgOff, "BG_OFF")];
+const SWITCHES: [(Switch, &str); 4] = [
+    (Switch::Noop, "NOOP"),
+    (Switch::D3dbgPin, "D3DBG_PIN"),
+    (Switch::BgOff, "BG_OFF"),
+    (Switch::D3dbgEco, "D3DBG_ECO"),
+];
 
 /// The switches' bits from the environment (phase A), and those of phase B.
 static BASE: OnceLock<(u32, u32)> = OnceLock::new();
@@ -326,6 +336,7 @@ fn card_report() {
 pub(crate) fn on_report(_fps: f64, draws: f64) {
     tick_ab(draws);
     place_background_threads();
+    eco_background_threads();
     background_mode();
     card_report();
     stages_report();
@@ -443,6 +454,79 @@ fn place_background_threads() {
 
 #[cfg(not(windows))]
 fn place_background_threads() {}
+
+/// Per D3D background thread: whether it was made EcoQoS ([`Switch::D3dbgEco`]).
+#[cfg(windows)]
+static ECO: Mutex<Option<HashMap<u32, (bool, i32)>>> = Mutex::new(None);
+
+/// With [`Switch::D3dbgEco`]: the D3D background threads made EcoQoS and
+/// idle priority (and given back, normal and unthrottled, when it goes off).
+#[cfg(windows)]
+fn eco_background_threads() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetThreadPriority, OpenThread, SetThreadInformation, SetThreadPriority, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_IDLE,
+        THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION, ThreadPowerThrottling,
+    };
+    let want = on(Switch::D3dbgEco);
+    let mut eco = ECO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let eco = eco.get_or_insert_with(HashMap::new);
+    if !want && eco.values().all(|&(e, _)| !e) {
+        return;
+    }
+    let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let names = names.get_or_insert_with(HashMap::new);
+    let (mut set, mut back) = (0u32, 0u32);
+    for t in snapshot() {
+        let name = names.entry(t.tid).or_insert_with(|| name_of(t.tid));
+        if !name.starts_with("D3D_Background_Thread") {
+            continue;
+        }
+        let (is, before) = eco.get(&t.tid).copied().unwrap_or((false, i32::MAX));
+        if is == want {
+            continue;
+        }
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: if want { THREAD_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+        };
+        // SAFETY: a handle of a thread of this process, opened and closed
+        // here; the state lives for the call.
+        unsafe {
+            let h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, t.tid);
+            if h.is_null() {
+                continue;
+            }
+            let throttled = SetThreadInformation(
+                h,
+                ThreadPowerThrottling,
+                (&raw const state).cast(),
+                std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+            ) != 0;
+            // The priority it had, kept to be given back.
+            let before = if want { GetThreadPriority(h) } else { before };
+            let prioritised = if want {
+                SetThreadPriority(h, THREAD_PRIORITY_IDLE) != 0
+            } else {
+                // (0x7fffffff: GetThreadPriority's error return; left alone.)
+                before != i32::MAX && before != 0x7fff_ffff && SetThreadPriority(h, before) != 0
+            };
+            if throttled || prioritised {
+                eco.insert(t.tid, (want, before));
+                if want { set += 1 } else { back += 1 }
+            }
+            CloseHandle(h);
+        }
+    }
+    if set + back > 0 {
+        tracing::info!("opti: D3D background threads: {set} made EcoQoS at idle priority, {back} given back");
+    }
+}
+
+#[cfg(not(windows))]
+fn eco_background_threads() {}
 
 /// With [`Switch::BgOff`]: the device's background processing mode follows
 /// the switch (set again only when the switch changes).
