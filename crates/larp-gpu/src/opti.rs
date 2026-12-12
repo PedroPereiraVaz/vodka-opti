@@ -310,7 +310,7 @@ pub(crate) fn on_report(_fps: f64, draws: f64) {
     let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let names = names.get_or_insert_with(HashMap::new);
     let mut text = String::new();
-    for &(tid, pct, priority, sw) in used.iter().take(16).filter(|u| u.1 >= 3.0) {
+    for &(tid, pct, priority, sw) in used.iter().take(32).filter(|u| u.1 >= 1.5) {
         let name = names.entry(tid).or_insert_with(|| name_of(tid));
         use std::fmt::Write;
         let _ = write!(text, " {name}={pct:.0}%/p{priority}/{sw:.0}cs");

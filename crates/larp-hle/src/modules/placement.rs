@@ -461,7 +461,30 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     // thread alone.
     let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
     console_float_mode();
+    opti_name_title_thread(start as usize);
     start(parameter)
+}
+
+/// vodka-opti: with `LARP_OPTI_THREADS=1`, a title thread is named after its
+/// start routine's offset in the title's main image (`title+<hex>`), so the
+/// thread report can tell the title's threads apart, run after run.
+fn opti_name_title_thread(start: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_OPTI_THREADS").is_some_and(|v| !v.is_empty() && v != "0")) {
+        return;
+    }
+    let name = match crate::runtime::main_image() {
+        Some(base) if start >= base && start - base < crate::runtime::image_size(base) => format!("title+{:x}", start - base),
+        _ => format!("title@{start:x}"),
+    };
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: this thread's own handle and a NUL-terminated string.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadDescription(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            wide.as_ptr(),
+        );
+    }
 }
 
 /// Binds a thread of the layer's that does a frame's work (`larp_gpu::on_frame_thread`).

@@ -165,9 +165,64 @@ def paired(windows):
             "B_better_in": sum(d > 0 for d in diffs)}
 
 
+def group(paths, warmup):
+    """Runs named <tag>-<config>-r<round>: per config, the mean of the runs'
+    medians, and per round the change of each config against the first."""
+    runs = []
+    for a in paths:
+        p, lines = read(a)
+        m = re.search(r"-([A-Za-z0-9_]+)-r(\d+)$", p.parent.name)
+        if not m:
+            continue
+        r = analyse(lines, warmup)
+        ph = r["phases"].get("-") or next(iter(r["phases"].values()), None)
+        if not ph:
+            continue
+        runs.append({"config": m[1], "round": int(m[2]), **ph})
+    if not runs:
+        return {}
+    configs = []
+    for x in runs:
+        if x["config"] not in configs:
+            configs.append(x["config"])
+    out = {}
+    for c in configs:
+        xs = [x for x in runs if x["config"] == c]
+        out[c] = {
+            "runs": len(xs),
+            "fps_median_mean": round(st.mean(x["fps_median"] for x in xs), 2),
+            "fps_medians": [x["fps_median"] for x in xs],
+            "low1_mean": round(st.mean(x["low1_median"] for x in xs if x["low1_median"]), 2),
+            "prep_ms_mean": round(st.mean(x["prep_ms_median"] for x in xs), 2),
+            "draws_mean": int(st.mean(x["draws_median"] for x in xs)),
+            "cpus_mean": round(st.mean(x.get("process_cpus_mean", 0) for x in xs), 2),
+        }
+    base = configs[0]
+    for c in configs[1:]:
+        diffs = []
+        for x in runs:
+            if x["config"] != c:
+                continue
+            b = [y for y in runs if y["config"] == base and y["round"] == x["round"]]
+            if b:
+                diffs.append((x["fps_median"] / b[0]["fps_median"] - 1) * 100)
+        if diffs:
+            out[c]["vs_" + base + "_pct_by_round"] = [round(d, 1) for d in diffs]
+            out[c]["vs_" + base + "_pct_mean"] = round(st.mean(diffs), 1)
+    return out
+
+
 def main(argv):
     warmup = 30
     as_json = "--json" in argv
+    if "--group" in argv:
+        args = [a for a in argv if a not in ("--group", "--json")]
+        if "--warmup" in args:
+            i = args.index("--warmup")
+            warmup = float(args[i + 1])
+            del args[i:i + 2]
+        print(json.dumps(group(args, warmup), indent=1))
+        return
     args = [a for a in argv if a != "--json"]
     if "--warmup" in args:
         i = args.index("--warmup")
