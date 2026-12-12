@@ -7223,7 +7223,7 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
+    fn small_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
@@ -7248,7 +7248,7 @@ impl Host {
                 })
                 .collect();
             self.copies_behind_tiles();
-            self.copy_send(number, &copies);
+            self.copy_send(number, &copies, coalesce.as_deref_mut());
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -7347,7 +7347,7 @@ impl Host {
             if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
                 return;
             }
-            if let Some(batch) = prelude
+            if let Some(batch) = prelude.as_deref_mut()
                 && batch.heap_scatter.is_some()
             {
                 self.flush_prelude_sends(batch);
@@ -7355,7 +7355,7 @@ impl Host {
             if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
                 scatter.before_heap_copy(self);
             }
-            self.copy_send(number, copies);
+            self.copy_send(number, copies, prelude.as_deref_mut());
         });
     }
 
@@ -7531,7 +7531,12 @@ impl Host {
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
-    pub(crate) fn copy_send<R: std::borrow::Borrow<ID3D12Resource>>(&self, number: u64, copies: &[CopyUp<R>]) {
+    pub(crate) fn copy_send<R: std::borrow::Borrow<ID3D12Resource>>(
+        &self,
+        number: u64,
+        copies: &[CopyUp<R>],
+        coalesce: Option<&mut PreludeSends>,
+    ) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
@@ -7542,8 +7547,13 @@ impl Host {
             return;
         }
         // `LARP_OPTI_COPY_INLINE`: a direct list of ours on the graphics
-        // queue, sent at once ahead of the submission ([`copies_inline`]).
+        // queue ([`copies_inline`]): put into the submission's own
+        // `ExecuteCommandLists` batch ahead of its lists where it has one
+        // (`coalesce`), so the copies cost no call and no drain of their own;
+        // else sent at once ahead of it.
         let inline = copies_inline();
+        let coalesce = if inline { coalesce } else { None };
+        let ahead = coalesce.is_none();
         let got = if inline { self.small_list() } else { self.copy_list() };
         let Some((lease, list)) = got else {
             fail(format_args!("no list for the copies"));
@@ -7552,9 +7562,11 @@ impl Host {
             // As the layer's other sends to the graphics queue: behind every
             // compute flight in the air, and marked for the compute queue.
             self.graphics_send(crate::queues::SEND_COPIES, |_| true);
-            crate::cardzones::layer(&list, true, "layer: copies on the graphics queue");
+            crate::cardzones::layer(&list, ahead, "layer: copies on the graphics queue");
         }
         let mut counts = [0; 2 * COPY_CLASSES];
+        // The buffers written, once each (for the coalesced batch's barriers).
+        let mut written: Vec<usize> = Vec::new();
         // SAFETY: the list's last submission finished; the caller keeps the
         // source and destination buffers alive until this one finishes.
         let sent = unsafe {
@@ -7564,13 +7576,40 @@ impl Host {
                     list.CopyBufferRegion(copy.to.borrow(), at, copy.from.borrow(), offset, len);
                     counts[2 * copy.class as usize] += 1;
                     counts[2 * copy.class as usize + 1] += len;
+                    if !ahead {
+                        written.push(index);
+                    }
                 });
+                if !ahead {
+                    // In the submission's batch: no decay at its end before
+                    // its lists, so each buffer goes back to `COMMON` here
+                    // (as the layer's other coalesced sends), and later lists
+                    // may read through a typed alias over the fed heap.
+                    let mut seen = std::collections::HashSet::with_capacity(written.len());
+                    let back: Vec<D3D12_RESOURCE_BARRIER> = written
+                        .iter()
+                        .map(|&index| copies[index].to.borrow())
+                        .filter(|to| seen.insert(to.as_raw() as usize))
+                        .map(|to| transition(to, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON))
+                        .collect();
+                    if !back.is_empty() {
+                        list.ResourceBarrier(&back);
+                    }
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                        ..Default::default()
+                    }]);
+                }
                 if inline {
                     crate::cardzones::layer_close(&list);
                 }
                 list.Close()?;
-                let queue = if inline { &self.queues[crate::queues::GRAPHICS] } else { &self.copy_queue };
-                crate::residency::execute(queue, &[Some((*list).clone())]);
+                if let Some(batch) = coalesce {
+                    batch.push(list.cast()?);
+                } else {
+                    let queue = if inline { &self.queues[crate::queues::GRAPHICS] } else { &self.copy_queue };
+                    crate::residency::execute(queue, &[Some((*list).clone())]);
+                }
                 Ok(())
             })
         };
@@ -7578,7 +7617,11 @@ impl Host {
             fail(format_args!("copies could not be sent ({e})"));
         }
         if inline {
-            self.card_sent(crate::queues::GRAPHICS);
+            if ahead {
+                self.card_sent(crate::queues::GRAPHICS);
+            } else {
+                crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+            }
             keep_small(number, (lease, list), Vec::new());
         } else {
             keep_copy(number, (lease, list));
@@ -7589,7 +7632,12 @@ impl Host {
             }
         }
         COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        // Coalesced, the copies run with the submission's lists, and the
+        // compute queue goes behind them by the sends' signal
+        // ([`Host::sends_signal`]); a signal now would come before them.
+        if ahead {
+            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -7660,7 +7708,7 @@ impl Host {
     /// so far go out first here, which holds those of every copy taken (a
     /// piece takes its chunks before its bytes are queued), and the copy
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
-    fn pieces_send(&self, number: u64) {
+    fn pieces_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("pieces_send");
         let copies = crate::pieces::take();
         if copies.is_empty() {
@@ -7668,7 +7716,7 @@ impl Host {
         }
         crate::sparse::send(self);
         self.copies_behind_tiles();
-        self.copy_send(number, &copies);
+        self.copy_send(number, &copies, coalesce);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
         // queue runs behind the copies: the upload memory, and the buffer
@@ -10362,7 +10410,7 @@ impl Host {
             // Drain any already-queued piece and owned buffer uploads early and
             // signal the copy queue immediately so copy DMA overlaps submission prep
             // (OceanDrive 58d4718b8b).
-            self.pieces_send(this_submission);
+            self.pieces_send(this_submission, prelude_sends.as_mut());
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission, prelude_sends.as_mut());
             }
@@ -10596,7 +10644,7 @@ impl Host {
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-        self.pieces_send(this_submission);
+        self.pieces_send(this_submission, prelude_sends.as_mut());
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
