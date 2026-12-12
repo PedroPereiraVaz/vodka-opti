@@ -7531,7 +7531,7 @@ impl Host {
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
-    pub(crate) fn copy_send<R: std::borrow::Borrow<ID3D12Resource>>(
+    fn copy_send<R: std::borrow::Borrow<ID3D12Resource>>(
         &self,
         number: u64,
         copies: &[CopyUp<R>],
