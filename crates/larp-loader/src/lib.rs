@@ -34,6 +34,7 @@ mod relocate;
 mod replay;
 pub mod resolve;
 mod stacks;
+pub mod opti_sample;
 mod threads;
 mod thunks;
 mod tls;

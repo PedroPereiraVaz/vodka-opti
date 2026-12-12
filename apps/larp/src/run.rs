@@ -48,6 +48,7 @@ pub fn run(
     drop(prepared);
     drop(original);
     larp_hle::runtime::set_main_image(image.base());
+    larp_loader::opti_sample::start(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
     println!(
