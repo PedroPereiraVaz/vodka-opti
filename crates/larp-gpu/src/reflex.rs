@@ -432,6 +432,19 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
     }
 }
 
+/// `LARP_OPTI_REFLEX_NOSLEEP=1` (read once): [`tick_begin`] gives the
+/// markers but not the sleep.
+fn no_sleep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_OPTI_REFLEX_NOSLEEP").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("opti: Reflex markers without its sleep (LARP_OPTI_REFLEX_NOSLEEP=1)");
+        }
+        on
+    })
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
@@ -441,10 +454,18 @@ pub fn tick_begin() {
     {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        let slept_ok = match api {
-            Backend::Streamline => crate::streamline::reflex_sleep(frame),
-            // SAFETY: the host device.
-            Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
+        // `LARP_OPTI_REFLEX_NOSLEEP=1`: the markers stay (frame generation
+        // paces by them), the sleep goes: the title runs as far ahead as its
+        // own frame queue lets it, so the card is never left waiting for a
+        // tick that was started late.
+        let slept_ok = if no_sleep() {
+            true
+        } else {
+            match api {
+                Backend::Streamline => crate::streamline::reflex_sleep(frame),
+                // SAFETY: the host device.
+                Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
+            }
         };
         if !slept_ok {
             REFUSED.fetch_add(1, Relaxed);
@@ -545,6 +566,14 @@ pub(crate) fn line() {
     }
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
+    static BENCH: OnceLock<bool> = OnceLock::new();
+    if *BENCH.get_or_init(|| std::env::var_os("LARP_OPTI_THREADS").is_some()) {
+        tracing::info!(
+            "opti: reflex {} sleeps, {:.2} ms on average",
+            sleeps,
+            slept as f64 / 1e3 / sleeps.max(1) as f64
+        );
+    }
     tracing::debug!(
         "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
         sleeps,

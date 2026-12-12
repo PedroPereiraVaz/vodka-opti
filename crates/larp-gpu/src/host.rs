@@ -346,6 +346,26 @@ fn keep_copy(number: u64, (lease, list): Small) {
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
 }
 
+/// `LARP_OPTI_COPY_INLINE=1` (read once): [`Host::copy_send`]'s copies go
+/// to the graphics queue in a direct list of ours sent ahead of the
+/// submission, not to the copy queue. One queue runs the tile mappings, the
+/// copies and the lists in order, so the copy queue no longer waits for the
+/// graphics queue's mappings and the graphics queue no longer waits for the
+/// copy queue (the round trips that left the card idle, about 9 a frame in
+/// the city). The compute queue still waits for the copies, by the same
+/// fence, now signalled on the graphics queue.
+pub(crate) fn copies_inline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_OPTI_COPY_INLINE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("opti: the layer's copies go to the graphics queue (LARP_OPTI_COPY_INLINE=1)");
+        }
+        on
+    })
+}
+
 /// Copy-queue work still needs a fence signal ([`Host::signal_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -3320,6 +3340,9 @@ impl HeapScatter {
     /// Under the submission lock. Preserve last-writer-wins across drains
     /// when the earlier one went to graphics and this one uses the copy queue.
     fn before_heap_copy(&self, host: &Host) {
+        if copies_inline() {
+            return;
+        }
         let value = self.sent.load(Ordering::Relaxed);
         if value <= self.waited.load(Ordering::Relaxed) {
             return;
@@ -7518,9 +7541,19 @@ impl Host {
         if plan.is_empty() {
             return;
         }
-        let Some((lease, list)) = self.copy_list() else {
-            fail(format_args!("no list for the copy queue"));
+        // `LARP_OPTI_COPY_INLINE`: a direct list of ours on the graphics
+        // queue, sent at once ahead of the submission ([`copies_inline`]).
+        let inline = copies_inline();
+        let got = if inline { self.small_list() } else { self.copy_list() };
+        let Some((lease, list)) = got else {
+            fail(format_args!("no list for the copies"));
         };
+        if inline {
+            // As the layer's other sends to the graphics queue: behind every
+            // compute flight in the air, and marked for the compute queue.
+            self.graphics_send(crate::queues::SEND_COPIES, |_| true);
+            crate::cardzones::layer(&list, true, "layer: copies on the graphics queue");
+        }
         let mut counts = [0; 2 * COPY_CLASSES];
         // SAFETY: the list's last submission finished; the caller keeps the
         // source and destination buffers alive until this one finishes.
@@ -7532,15 +7565,24 @@ impl Host {
                     counts[2 * copy.class as usize] += 1;
                     counts[2 * copy.class as usize + 1] += len;
                 });
+                if inline {
+                    crate::cardzones::layer_close(&list);
+                }
                 list.Close()?;
-                crate::residency::execute(&self.copy_queue, &[Some((*list).clone())]);
+                let queue = if inline { &self.queues[crate::queues::GRAPHICS] } else { &self.copy_queue };
+                crate::residency::execute(queue, &[Some((*list).clone())]);
                 Ok(())
             })
         };
         if let Err(e) = sent {
-            fail(format_args!("copies could not be sent on the copy queue ({e})"));
+            fail(format_args!("copies could not be sent ({e})"));
         }
-        keep_copy(number, (lease, list));
+        if inline {
+            self.card_sent(crate::queues::GRAPHICS);
+            keep_small(number, (lease, list), Vec::new());
+        } else {
+            keep_copy(number, (lease, list));
+        }
         for (counter, count) in COPY_COUNTS.iter().zip(counts) {
             if count != 0 {
                 counter.fetch_add(count, Ordering::Relaxed);
@@ -7557,8 +7599,12 @@ impl Host {
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
+            // `LARP_OPTI_COPY_INLINE`: the copies ran on the graphics queue,
+            // and the fence is signalled there behind them (for the compute
+            // queue's waits, [`Host::behind_copies`]).
+            let queue = if copies_inline() { &self.queues[crate::queues::GRAPHICS] } else { &self.copy_queue };
             // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            if let Err(e) = unsafe { queue.Signal(&self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
@@ -7577,6 +7623,11 @@ impl Host {
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
+        // `LARP_OPTI_COPY_INLINE`: the copies are on the graphics queue
+        // itself, ahead of whatever is sent to it after them.
+        if queue == crate::queues::GRAPHICS && copies_inline() {
+            return;
+        }
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
@@ -9785,6 +9836,11 @@ impl Host {
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_tiles(&self) {
+        // `LARP_OPTI_COPY_INLINE`: the copies follow the mappings on the
+        // graphics queue itself.
+        if copies_inline() {
+            return;
+        }
         let value = self.tiles_sent.load(Ordering::Relaxed);
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
             return;
