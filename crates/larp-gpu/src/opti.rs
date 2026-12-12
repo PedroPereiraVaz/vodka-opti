@@ -34,10 +34,20 @@ fn env_on(key: &str) -> bool {
 pub enum Switch {
     /// Placeholder so the set is never empty; no code reads it.
     Noop = 0,
+    /// The D3D runtime's background threads (the driver's idle-priority
+    /// shader recompiles, "D3D Background Thread") kept on the last core
+    /// (`LARP_OPTI_D3DBG_MASK`, default its two logical processors), away
+    /// from the cores the title and the layer use.
+    D3dbgPin = 1,
+    /// The driver's background shader recompiles stopped through D3D12
+    /// (`SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK)`; Windows
+    /// honours it only in developer mode).
+    BgOff = 2,
 }
 
 /// Every switch with its name, for the environment and the log.
-const SWITCHES: [(Switch, &str); 1] = [(Switch::Noop, "NOOP")];
+const SWITCHES: [(Switch, &str); 3] =
+    [(Switch::Noop, "NOOP"), (Switch::D3dbgPin, "D3DBG_PIN"), (Switch::BgOff, "BG_OFF")];
 
 /// The switches' bits from the environment (phase A), and those of phase B.
 static BASE: OnceLock<(u32, u32)> = OnceLock::new();
@@ -284,6 +294,8 @@ fn stages_report() {
 /// Called by the host with each frame line (`fps`, `draws` a frame).
 pub(crate) fn on_report(_fps: f64, draws: f64) {
     tick_ab(draws);
+    place_background_threads();
+    background_mode();
     stages_report();
     if !threads_on() {
         return;
@@ -321,4 +333,107 @@ pub(crate) fn on_report(_fps: f64, draws: f64) {
         used.len()
     );
     *last = Some(Last { at: now, times: snap.iter().map(|t| (t.tid, (t.time, t.switches))).collect() });
+}
+
+// ---------------------------------------------------------------------------
+// Where the D3D runtime's background threads run.
+
+/// Threads pinned by [`place_background_threads`], and whether they are.
+static PINNED: Mutex<Option<HashMap<u32, bool>>> = Mutex::new(None);
+
+#[cfg(windows)]
+fn masks() -> (usize, usize) {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: our own process and two out pointers.
+    unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+    let all = if process == 0 { usize::MAX } else { process };
+    let asked = std::env::var("LARP_OPTI_D3DBG_MASK")
+        .ok()
+        .and_then(|v| usize::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+        .filter(|&m| m != 0 && m & all == m);
+    // Default: the two highest logical processors (one core with SMT).
+    let last: usize = if all == 0 { 0 } else { (usize::BITS - 1 - all.leading_zeros()) as usize };
+    let pin = asked.unwrap_or_else(|| {
+        let mut m = 1usize << last;
+        if last >= 1 && all & (1 << (last - 1)) != 0 {
+            m |= 1 << (last - 1);
+        }
+        m
+    });
+    (all, pin)
+}
+
+/// With [`Switch::D3dbgPin`] on: every thread named "D3D Background
+/// Thread" gets the pin mask; with it off, the ones pinned get the whole
+/// process mask back. Called with each frame line (new threads are found
+/// within 5 s).
+#[cfg(windows)]
+fn place_background_threads() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenThread, SetThreadAffinityMask, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION};
+    let want = on(Switch::D3dbgPin);
+    let mut pinned = PINNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pinned = pinned.get_or_insert_with(HashMap::new);
+    if !want && pinned.values().all(|&p| !p) {
+        return;
+    }
+    let (all, pin) = masks();
+    let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let names = names.get_or_insert_with(HashMap::new);
+    let (mut set, mut back) = (0u32, 0u32);
+    for t in snapshot() {
+        let name = names.entry(t.tid).or_insert_with(|| name_of(t.tid));
+        if !name.starts_with("D3D_Background_Thread") {
+            continue;
+        }
+        let is = pinned.get(&t.tid).copied().unwrap_or(false);
+        if is == want {
+            continue;
+        }
+        // SAFETY: a handle of a thread of this process, opened and closed here.
+        unsafe {
+            let h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, t.tid);
+            if h.is_null() {
+                continue;
+            }
+            if SetThreadAffinityMask(h, if want { pin } else { all }) != 0 {
+                pinned.insert(t.tid, want);
+                if want { set += 1 } else { back += 1 }
+            }
+            CloseHandle(h);
+        }
+    }
+    if set + back > 0 {
+        tracing::info!("opti: D3D background threads: {set} kept on processors {pin:#x}, {back} given back all of {all:#x}");
+    }
+}
+
+#[cfg(not(windows))]
+fn place_background_threads() {}
+
+/// With [`Switch::BgOff`]: the device's background processing mode follows
+/// the switch (set again only when the switch changes).
+fn background_mode() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+        D3D12_MEASUREMENTS_ACTION_KEEP_ALL, ID3D12Device6,
+    };
+    use windows::core::Interface;
+    static SET: AtomicU32 = AtomicU32::new(u32::MAX);
+    let want = u32::from(on(Switch::BgOff));
+    let was = SET.load(Relaxed);
+    if was == want || (was == u32::MAX && want == 0) {
+        return;
+    }
+    SET.store(want, Relaxed);
+    let Some(host) = crate::host::host() else { return };
+    let Ok(device) = host.device.cast::<ID3D12Device6>() else {
+        tracing::info!("opti: background processing: no ID3D12Device6");
+        return;
+    };
+    let mode = if want == 1 { D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK } else { D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED };
+    // SAFETY: a plain call on the device; no event, no out flag.
+    let r = unsafe { device.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) };
+    tracing::info!(disabled = want == 1, ok = r.is_ok(), "opti: background processing mode set ({r:?})");
 }
