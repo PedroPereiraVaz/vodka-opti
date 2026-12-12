@@ -28,7 +28,7 @@ $rel = Split-Path -Parent $Exe
 
 if (Get-Process -Name vodka, larp -ErrorAction SilentlyContinue) {
     'ABORT: vodka.exe o larp.exe ya esta en marcha (alguien esta jugando); no se mide.'
-    exit 3
+    exit 99
 }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $out = Join-Path $root "results\$stamp-$Label"
@@ -117,3 +117,4 @@ while (-not $p.HasExited) {
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; Start-Sleep -Seconds 3 }
 Say "exit code $($p.ExitCode)"
 "RESULTS=$out"
+exit 0

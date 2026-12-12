@@ -29,7 +29,7 @@ for ($r = 1; $r -le $Rounds; $r++) {
         try {
             & $bench -Label "$Tag-$($c.Name)-r$r" -Live -AutoStart -MaxMinutes 20 -WorldSeconds $WorldSeconds -Pristine $pristineHere -Extra $extra
         } catch { "bench failed: $_" }
-        if ($LASTEXITCODE -eq 3) { 'someone is playing: experiment stopped'; exit 3 }
+        if ($LASTEXITCODE -eq 99) { 'someone is playing: experiment stopped'; exit 99 }
         Start-Sleep -Seconds 20
     }
 }
