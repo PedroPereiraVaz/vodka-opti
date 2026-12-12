@@ -16,8 +16,10 @@ param(
     [int]$WorldSeconds = 300,
     [string]$InputScript = '',
     [switch]$Live,
+    [switch]$AutoStart,          # with -Live: press A every 8 s until the world is drawn (the title's start screen loads the last save)
     [int]$CaptureEvery = 0,
-    [string]$Extra = ''          # more variables: 'LARP_X=1;LARP_Y=2'
+    [string]$Extra = '',         # more variables: 'LARP_X=1;LARP_Y=2'
+    [string]$Pristine = 'data-pristine'   # bench\<this> holds the saves and settings the run starts from
 )
 $ErrorActionPreference = 'Stop'
 $root = 'E:\Games\vodka-opti'
@@ -36,7 +38,7 @@ function Say($text) { $line = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $text
 
 # The saves and settings, as they were when the bench was set up.
 $data = Join-Path $root 'bench\data'
-robocopy (Join-Path $root 'bench\data-pristine') $data /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+robocopy (Join-Path $root "bench\$Pristine") $data /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
 
 $vars = [ordered]@{
     LARP_SHADER_REPLACE   = (Join-Path (Split-Path -Parent (Split-Path -Parent $rel)) 'target\shader-replace')
@@ -82,6 +84,8 @@ Say "started pid $($p.Id) ($Label)"
 $t0 = Get-Date
 $world = $null
 $lastShot = Get-Date
+$lastPress = Get-Date
+$presses = 0
 $lastSay = Get-Date
 $frameRe = 'larp_gpu::host:\S*\s+([0-9.]+) fps, .*?, ([0-9]+) draws/frame'
 while (-not $p.HasExited) {
@@ -92,6 +96,11 @@ while (-not $p.HasExited) {
     if ($null -eq $world -and $last -match $frameRe -and [int]$Matches[2] -gt 1500) {
         $world = $now
         Say "world drawn ($($Matches[1]) fps, $($Matches[2]) draws/frame); measuring $WorldSeconds s"
+    }
+    if ($AutoStart -and $Live -and $null -eq $world -and ($now - $t0).TotalSeconds -ge 30 -and ($now - $lastPress).TotalSeconds -ge 8) {
+        $presses++
+        Set-Content -Path $liveFile -Value "# press $presses`r`n0s press A" -Encoding ascii
+        $lastPress = $now
     }
     if ($CaptureEvery -gt 0 -and ($now - $lastShot).TotalSeconds -ge $CaptureEvery) {
         Set-Content -Path (Join-Path $shots 'now') -Value '' ; $lastShot = $now
