@@ -291,11 +291,43 @@ fn stages_report() {
     tracing::info!("opti: stages over {secs:.1} s (ms per second, all threads):{text}");
 }
 
+/// The card's clock per frame (`host::card_clock_line`, every second): ms
+/// with nothing of ours queued, of that while the submitting thread was
+/// working, ms the submitting thread stood waiting for the card, ms both
+/// queues had work, ms the graphics / compute queue stood at a wait for the
+/// other; and the frame's ms. Summed until the next frame line.
+static CARD: Mutex<([f64; 7], u32)> = Mutex::new(([0.0; 7], 0));
+
+pub(crate) fn card_clock(v: [f64; 6], ms: f64) {
+    let mut c = CARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (i, x) in v.iter().enumerate() {
+        c.0[i] += x;
+    }
+    c.0[6] += ms;
+    c.1 += 1;
+}
+
+fn card_report() {
+    let (sum, n) = std::mem::take(&mut *CARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    if n == 0 {
+        return;
+    }
+    let a: Vec<f64> = sum.iter().map(|x| x / f64::from(n)).collect();
+    let busy = if a[6] > 0.0 { (100.0 * (1.0 - a[0] / a[6])).clamp(0.0, 100.0) } else { 0.0 };
+    tracing::info!(
+        "opti: card per frame: {busy:.0}% busy; nothing of ours queued {:.1} ms (of it {:.1} ms while the submitting thread worked), \
+         submitting thread waited for the card {:.1} ms, both queues busy {:.1} ms, graphics queue waited for compute {:.1} ms, \
+         compute for graphics {:.1} ms; frame {:.1} ms",
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6]
+    );
+}
+
 /// Called by the host with each frame line (`fps`, `draws` a frame).
 pub(crate) fn on_report(_fps: f64, draws: f64) {
     tick_ab(draws);
     place_background_threads();
     background_mode();
+    card_report();
     stages_report();
     if !threads_on() {
         return;

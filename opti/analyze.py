@@ -29,6 +29,7 @@ FPS = re.compile(TS + r"\s+INFO larp_gpu::host: ([0-9.]+) fps, ([0-9.]+) ms/fram
 PRES = re.compile(TS + r"\s+INFO larp_gpu::host: times between presents over (\d+) frames: shortest ([0-9.]+) ms, median ([0-9.]+), 95th percentile ([0-9.]+), 99th ([0-9.]+), longest ([0-9.]+)")
 THREADS = re.compile(TS + r"\s+INFO larp_gpu::opti: opti: threads: process ([0-9.]+) logical processors over ([0-9.]+) s, (\d+) threads; busiest[^:]*:(.*)$")
 PHASE = re.compile(TS + r"\s+INFO larp_gpu::opti: opti: phase ([AB])")
+CARD = re.compile(TS + r"\s+INFO larp_gpu::opti: opti: card per frame: ([0-9.]+)% busy; nothing of ours queued ([0-9.]+) ms")
 STAGES = re.compile(TS + r"\s+INFO larp_gpu::opti: opti: stages over ([0-9.]+) s \(ms per second, all threads\):(.*)$")
 TOK = re.compile(r"(\S+)=([0-9.]+)%/p(-?\d+)/([0-9.]+)cs")
 
@@ -62,6 +63,7 @@ def analyse(lines, warmup):
     thr = []     # (time, process, [(name, pct)])
     phases = []  # (time, phase)
     stages = []  # (time, {stage: ms per second})
+    cards = []   # (time, busy %, idle ms)
     for l in lines:
         if m := FPS.match(l):
             frames.append((t(m[1]), float(m[2]), float(m[3]), float(m[4]), float(m[7]), int(m[8])))
@@ -71,6 +73,8 @@ def analyse(lines, warmup):
             thr.append((t(m[1]), float(m[2]), [(a, float(b)) for a, b, _, _ in TOK.findall(m[5])]))
         elif m := PHASE.match(l):
             phases.append((t(m[1]), m[2]))
+        elif m := CARD.match(l):
+            cards.append((t(m[1]), float(m[2]), float(m[3])))
         elif m := STAGES.match(l):
             stages.append((t(m[1]), {a: float(b) for a, b in re.findall(r"(\w+)=([0-9.]+)", m[3])}))
 
@@ -124,6 +128,10 @@ def analyse(lines, warmup):
                     acc[thread_key(name)] += p
             r["process_cpus_mean"] = round(st.mean(x[1] for x in tw), 2)
             r["threads_mean_pct"] = {k: round(v / len(tw), 1) for k, v in sorted(acc.items(), key=lambda kv: -kv[1])[:14]}
+        cw = [x for x in cards if (world and (x[0] - world).total_seconds() >= warmup and phase_at(x[0]) == ph)]
+        if cw:
+            r["gpu_busy_pct"] = round(st.mean(x[1] for x in cw), 1)
+            r["gpu_idle_ms"] = round(st.mean(x[2] for x in cw), 1)
         sw = [x for x in stages if (world and (x[0] - world).total_seconds() >= warmup and phase_at(x[0]) == ph)]
         if sw:
             acc = defaultdict(float)
@@ -237,7 +245,8 @@ def main(argv):
         print(f"== {p}  (mundo desde {r['world_at']})")
         for ph, x in r["phases"].items():
             print(f"  fase {ph}: {x['windows']} ventanas | FPS mediana {x['fps_median']} media {x['fps_mean']} p10 {x['fps_p10']} | "
-                  f"1% bajo ~{x['low1_median']} | prep {x['prep_ms_median']} ms | draws {x['draws_median']}")
+                  f"1% bajo ~{x['low1_median']} | prep {x['prep_ms_median']} ms | draws {x['draws_median']}"
+                  + (f" | GPU ocupada {x['gpu_busy_pct']}% (libre {x['gpu_idle_ms']} ms/frame)" if "gpu_busy_pct" in x else ""))
             if "stages_ms_per_frame" in x:
                 print("    etapas del envio (ms por frame): " + ", ".join(f"{k} {v}" for k, v in x["stages_ms_per_frame"].items()))
             if "threads_mean_pct" in x:
