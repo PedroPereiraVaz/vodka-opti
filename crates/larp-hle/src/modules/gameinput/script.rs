@@ -178,13 +178,57 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// vodka-opti: `LARP_OPTI_INPUT_LIVE=<path>`, a file read again whenever
+    /// it changes; its steps count from the moment it is read.
+    live: Option<Live>,
+}
+
+/// vodka-opti: the live input file, its last change seen, and when it was
+/// last looked at.
+struct Live {
+    path: std::path::PathBuf,
+    seen: Option<(std::time::SystemTime, u64)>,
+    checked: Instant,
 }
 
 impl Scripted {
+    /// vodka-opti: reads the live file again if it changed, and adds its
+    /// steps, their times counted from now.
+    fn reload_live(&mut self, now: Instant) {
+        let Some(live) = self.live.as_mut() else { return };
+        if now.saturating_duration_since(live.checked) < Duration::from_millis(250) {
+            return;
+        }
+        live.checked = now;
+        let Ok(meta) = std::fs::metadata(&live.path) else { return };
+        let stamp = meta.modified().ok().map(|m| (m, meta.len()));
+        if stamp.is_none() || stamp == live.seen {
+            return;
+        }
+        live.seen = stamp;
+        let Ok(text) = std::fs::read_to_string(&live.path) else { return };
+        let elapsed = now.saturating_duration_since(self.started);
+        let frame = larp_gpu::frame::current();
+        match parse(&text) {
+            Ok(steps) => {
+                tracing::info!(steps = steps.len(), at_s = format_args!("{:.1}", elapsed.as_secs_f64()), "opti: live input: steps added");
+                for step in steps {
+                    let when = match step.when {
+                        When::Seconds(at) => When::Seconds(elapsed + at),
+                        When::Frame(n) => When::Frame(frame + n),
+                    };
+                    self.pending.push(Step { when, what: step.what });
+                }
+            }
+            Err((line, e)) => tracing::warn!(line, "opti: live input: refused: {e}"),
+        }
+    }
+
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
         let now = Instant::now();
+        self.reload_live(now);
         let buttons = &mut self.buttons;
         self.releases.retain(|&(at, bit)| {
             let due = at <= now;
@@ -206,11 +250,15 @@ impl Scripted {
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
         for step in due {
-            tracing::debug!(
-                "input script: frame {frame}, {:.1} s: {}",
-                elapsed.as_secs_f64(),
-                step.what
-            );
+            if self.live.is_some() {
+                tracing::info!("opti: input: frame {frame}, {:.1} s: {}", elapsed.as_secs_f64(), step.what);
+            } else {
+                tracing::debug!(
+                    "input script: frame {frame}, {:.1} s: {}",
+                    elapsed.as_secs_f64(),
+                    step.what
+                );
+            }
             match step.what {
                 What::Press(bit, held) => {
                     self.buttons |= bit;
@@ -303,8 +351,24 @@ fn process_start() -> Instant {
 /// The host's input, with the script `LARP_INPUT_SCRIPT` names played on
 /// slot 0; the host's alone when it is unset, unreadable or has a bad line.
 pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
+    let live = std::env::var_os("LARP_OPTI_INPUT_LIVE").filter(|p| !p.is_empty()).map(|path| Live {
+        path: path.into(),
+        seen: None,
+        checked: Instant::now(),
+    });
     let Some(path) = std::env::var_os("LARP_INPUT_SCRIPT").filter(|p| !p.is_empty()) else {
-        return host;
+        let Some(live) = live else { return host };
+        tracing::info!(path = %live.path.display(), "opti: live input: played on pad slot 0, which is connected from now on");
+        return Box::new(Scripted {
+            host,
+            started: Instant::now(),
+            pending: Vec::new(),
+            buttons: 0,
+            releases: Vec::new(),
+            sticks: [None; 2],
+            triggers: [None; 2],
+            live: Some(live),
+        });
     };
     let path = std::path::PathBuf::from(path);
     let text = match std::fs::read_to_string(&path) {
@@ -331,6 +395,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 releases: Vec::new(),
                 sticks: [None; 2],
                 triggers: [None; 2],
+                live,
             })
         }
         Err((line, e)) => {
